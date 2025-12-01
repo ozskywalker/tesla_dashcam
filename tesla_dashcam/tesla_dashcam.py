@@ -1046,9 +1046,6 @@ class Font(object):
 
     @property
     def size(self) -> int:
-        if (overriden := self._get_overridden("font_size")) is not None:
-            return int(overriden)
-
         return (
             int(max(16, 16 * self._layout.scale)) if self._size is None else self._size
         )
@@ -1067,10 +1064,7 @@ class Font(object):
 
     @property
     def halign(self) -> str:
-        if (overriden := self._get_overridden("font_halign")) is not None:
-            return str(overriden)
-
-        return HALIGN.get(self._halign, DEFAULT_FONT_HALIGN)
+        return HALIGN.get(self._halign, self._halign)
 
     @halign.setter
     def halign(self, value: str) -> None:
@@ -1078,9 +1072,7 @@ class Font(object):
 
     @property
     def valign(self) -> str:
-        if (overriden := self._get_overridden("font_valign")) is not None:
-            return str(overriden)
-        return VALIGN.get(self._valign, DEFAULT_FONT_VALIGN)
+        return VALIGN.get(self._valign, self._valign)
 
     @valign.setter
     def valign(self, value: str) -> None:
@@ -1102,11 +1094,7 @@ class Font(object):
     def ypos(self, value: int | None) -> None:
         self._ypos = value
 
-    def _get_overridden(self, attr) -> str | int | None:
-        try:
-            return getattr(self._layout, f"{attr}", None)()  # type: ignore[misc]
-        except (AttributeError, TypeError):
-            return None
+
 
 
 class Camera(object):
