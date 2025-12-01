@@ -2363,8 +2363,17 @@ def get_movie_files(
                             clip_filename_only,
                         )
                         continue
-                    clip_starting_timestamp = clip_starting_timestamp.astimezone(
-                        get_localzone()
+
+                    # Old format clips are assumed to be in local timezone
+                    clip_starting_timestamp = clip_starting_timestamp.replace(tzinfo=get_localzone())
+
+                    # Normalize to UTC for internal storage
+                    clip_starting_timestamp = clip_starting_timestamp.astimezone(timezone.utc)
+
+                    _LOGGER.debug(
+                        "Parsed old format clip: %s -> UTC: %s",
+                        clip_filename_only,
+                        clip_starting_timestamp.isoformat()
                     )
                 else:
                     # This is for version 2019.16 and later
@@ -2375,12 +2384,18 @@ def get_movie_files(
                     except ValueError:
                         _LOGGER.debug(
                             "Invalid timestamp format in filename %s. Expected format "
-                            "is YYYY-MM-DD_HH-MM.",
+                            "is YYYY-MM-DD_HH-MM-SS.",
                             clip_filename_only,
                         )
                         continue
-                    clip_starting_timestamp = clip_starting_timestamp.astimezone(
-                        timezone.utc
+
+                    # New format clips (v2019.16+) are in UTC
+                    clip_starting_timestamp = clip_starting_timestamp.replace(tzinfo=timezone.utc)
+
+                    _LOGGER.debug(
+                        "Parsed new format clip: %s -> UTC: %s",
+                        clip_filename_only,
+                        clip_starting_timestamp.isoformat()
                     )
 
                 # Check if we already processed this timestamp.
@@ -3918,12 +3933,28 @@ def process_folders(
         first_clip_tmstp: datetime = event_info.start_timestamp
         last_clip_tmstp: datetime = event_info.end_timestamp
 
+        # Display folder information with timestamps
+        print(f"\n{get_current_timestamp()}Processing folder: {os.path.basename(event_folder)}")
+        print(
+            f"{get_current_timestamp()}  First clip: {first_clip_tmstp.astimezone(get_localzone()).isoformat()} (LOCAL) / "
+            f"{first_clip_tmstp.isoformat()} (UTC)"
+        )
+        print(
+            f"{get_current_timestamp()}  Last clip: {last_clip_tmstp.astimezone(get_localzone()).isoformat()} (LOCAL) / "
+            f"{last_clip_tmstp.isoformat()} (UTC)"
+        )
+
         # Skip this folder if we it does not fall within provided timestamps.
         if (
             video_settings["start_timestamp"] is not None
             and last_clip_tmstp < video_settings["start_timestamp"]
         ):
             # Clips from this folder are from before start timestamp requested.
+            print(
+                f"{get_current_timestamp()}  WARNING: start_timestamp "
+                f"{video_settings['start_timestamp'].astimezone(get_localzone()).isoformat()} "
+                "is after last clip, skipping folder"
+            )
             _LOGGER.debug(
                 "Clips in folder end at %s which is still before start timestamp %s",
                 last_clip_tmstp,
@@ -3936,6 +3967,11 @@ def process_folders(
             and first_clip_tmstp > video_settings["end_timestamp"]
         ):
             # Clips from this folder are from after end timestamp requested.
+            print(
+                f"{get_current_timestamp()}  WARNING: end_timestamp "
+                f"{video_settings['end_timestamp'].astimezone(get_localzone()).isoformat()} "
+                "is before first clip, skipping folder"
+            )
             _LOGGER.debug(
                 "Clips in folder start at %s which is after end timestamp %s",
                 first_clip_tmstp,
@@ -3946,6 +3982,39 @@ def process_folders(
         # No processing, add to list of movies to merge if what was provided is just a
         # file
         if event_info.isfile:
+            # Even for direct file input, check timestamp filters if provided
+            if (
+                video_settings["start_timestamp"] is not None
+                and event_info.end_timestamp < video_settings["start_timestamp"]
+            ):
+                print(
+                    f"{get_current_timestamp()}  WARNING: Skipping file: ends before start_timestamp "
+                    f"{video_settings['start_timestamp'].astimezone(get_localzone()).isoformat()}"
+                )
+                _LOGGER.debug(
+                    "Skipping file %s: ends at %s before start_timestamp %s",
+                    event_info.filename,
+                    event_info.end_timestamp.astimezone(get_localzone()).isoformat(),
+                    video_settings["start_timestamp"].astimezone(get_localzone()).isoformat()
+                )
+                continue
+
+            if (
+                video_settings["end_timestamp"] is not None
+                and event_info.start_timestamp > video_settings["end_timestamp"]
+            ):
+                print(
+                    f"{get_current_timestamp()}  WARNING: Skipping file: starts after end_timestamp "
+                    f"{video_settings['end_timestamp'].astimezone(get_localzone()).isoformat()}"
+                )
+                _LOGGER.debug(
+                    "Skipping file %s: starts at %s after end_timestamp %s",
+                    event_info.filename,
+                    event_info.start_timestamp.astimezone(get_localzone()).isoformat(),
+                    video_settings["end_timestamp"].astimezone(get_localzone()).isoformat()
+                )
+                continue
+
             key: str = event_info.template(
                 merge_group_template, timestamp_format, video_settings
             )
@@ -4077,31 +4146,141 @@ def process_folders(
                 event_start_timestamp,
             )
 
-        # Make sure that our event start timestamp is equal to or after
-        # our clip start timestamp and before our event end timestamp.
-        if not (first_clip_tmstp <= event_start_timestamp <= last_clip_tmstp):
-            # Event start timestamp is either before clip start timestamp or
-            # after clip end timestamp
-            # Setting it back to clip start timestamp
-            event_start_timestamp = first_clip_tmstp
-            _LOGGER.debug(
-                "Clip start timestamp changed back to %s as updated offset timestamp "
-                "was before clip start timestamp or after clip end timestamp",
-                first_clip_tmstp,
-            )
+        # Log current state before validation
+        _LOGGER.debug(
+            "Validating event timestamps: event_start=%s, event_end=%s, "
+            "first_clip=%s, last_clip=%s (all UTC)",
+            event_start_timestamp.isoformat(),
+            event_end_timestamp.isoformat(),
+            first_clip_tmstp.isoformat(),
+            last_clip_tmstp.isoformat()
+        )
 
-        # Make sure that our event end timestamp is equal to or after
-        # our clip start timestamp and before our event end timestamp.
-        if not (first_clip_tmstp <= event_end_timestamp <= last_clip_tmstp):
-            # Event end timestamp is either before clip start timestamp or
-            # after clip end timestamp
-            # Setting it back to clip end timestamp
-            event_end_timestamp = last_clip_tmstp
-            _LOGGER.debug(
-                "Clip end timestamp changed back to %s as updated offset timestamp "
-                "was before clip start timestamp or after clip end timestamp",
-                last_clip_tmstp,
-            )
+        # Apply user-provided start_timestamp override if specified
+        if video_settings["start_timestamp"] is not None:
+            # User explicitly provided a start timestamp - use it if valid
+            user_start = video_settings["start_timestamp"]
+
+            # Check if user's timestamp falls within available clips
+            if user_start < first_clip_tmstp:
+                print(
+                    f"{get_current_timestamp()}  WARNING: WARNING: start_timestamp "
+                    f"{user_start.astimezone(get_localzone()).isoformat()} is before first clip "
+                    f"{first_clip_tmstp.astimezone(get_localzone()).isoformat()}"
+                )
+                print(f"{get_current_timestamp()}  Adjusting to first available clip")
+                _LOGGER.warning(
+                    "User provided start_timestamp %s is before first available clip %s. "
+                    "Using first clip timestamp instead.",
+                    user_start.astimezone(get_localzone()).isoformat(),
+                    first_clip_tmstp.astimezone(get_localzone()).isoformat()
+                )
+                event_start_timestamp = first_clip_tmstp
+            elif user_start > last_clip_tmstp:
+                print(
+                    f"{get_current_timestamp()}  WARNING: start_timestamp "
+                    f"{user_start.astimezone(get_localzone()).isoformat()} is after last clip, skipping folder"
+                )
+                _LOGGER.warning(
+                    "User provided start_timestamp %s is after last available clip %s. "
+                    "Skipping this folder.",
+                    user_start.astimezone(get_localzone()).isoformat(),
+                    last_clip_tmstp.astimezone(get_localzone()).isoformat()
+                )
+                # This folder has no clips that match, skip it entirely
+                continue
+            else:
+                # User timestamp is valid - use it
+                event_start_timestamp = user_start
+                print(
+                    f"{get_current_timestamp()}  >> Using start_timestamp: "
+                    f"{event_start_timestamp.astimezone(get_localzone()).isoformat()} (falls within clip range)"
+                )
+                _LOGGER.debug(
+                    "Using user-provided start_timestamp: %s (LOCAL: %s)",
+                    event_start_timestamp.isoformat(),
+                    event_start_timestamp.astimezone(get_localzone()).isoformat()
+                )
+        else:
+            # No user override - validate calculated event_start_timestamp
+            # Make sure event start timestamp is within clip boundaries
+            if not (first_clip_tmstp <= event_start_timestamp <= last_clip_tmstp):
+                # Event start timestamp is outside clip boundaries
+                # Setting it back to clip start timestamp
+                _LOGGER.debug(
+                    "Calculated event_start_timestamp %s is outside clip range [%s, %s]. "
+                    "Resetting to first_clip_tmstp.",
+                    event_start_timestamp.isoformat(),
+                    first_clip_tmstp.isoformat(),
+                    last_clip_tmstp.isoformat()
+                )
+                event_start_timestamp = first_clip_tmstp
+
+        # Similar logic for end_timestamp
+        if video_settings["end_timestamp"] is not None:
+            user_end = video_settings["end_timestamp"]
+
+            if user_end > last_clip_tmstp:
+                print(
+                    f"{get_current_timestamp()}  WARNING: WARNING: end_timestamp "
+                    f"{user_end.astimezone(get_localzone()).isoformat()} is after last clip "
+                    f"{last_clip_tmstp.astimezone(get_localzone()).isoformat()}"
+                )
+                print(f"{get_current_timestamp()}  Adjusting to last available clip")
+                _LOGGER.warning(
+                    "User provided end_timestamp %s is after last available clip %s. "
+                    "Using last clip timestamp instead.",
+                    user_end.astimezone(get_localzone()).isoformat(),
+                    last_clip_tmstp.astimezone(get_localzone()).isoformat()
+                )
+                event_end_timestamp = last_clip_tmstp
+            elif user_end < first_clip_tmstp:
+                print(
+                    f"{get_current_timestamp()}  WARNING: end_timestamp "
+                    f"{user_end.astimezone(get_localzone()).isoformat()} is before first clip, skipping folder"
+                )
+                _LOGGER.warning(
+                    "User provided end_timestamp %s is before first available clip %s. "
+                    "Skipping this folder.",
+                    user_end.astimezone(get_localzone()).isoformat(),
+                    first_clip_tmstp.astimezone(get_localzone()).isoformat()
+                )
+                continue
+            else:
+                event_end_timestamp = user_end
+                print(
+                    f"{get_current_timestamp()}  >> Using end_timestamp: "
+                    f"{event_end_timestamp.astimezone(get_localzone()).isoformat()} (falls within clip range)"
+                )
+                _LOGGER.debug(
+                    "Using user-provided end_timestamp: %s (LOCAL: %s)",
+                    event_end_timestamp.isoformat(),
+                    event_end_timestamp.astimezone(get_localzone()).isoformat()
+                )
+        else:
+            # No user override - validate calculated event_end_timestamp
+            if not (first_clip_tmstp <= event_end_timestamp <= last_clip_tmstp):
+                _LOGGER.debug(
+                    "Calculated event_end_timestamp %s is outside clip range [%s, %s]. "
+                    "Resetting to last_clip_tmstp.",
+                    event_end_timestamp.isoformat(),
+                    first_clip_tmstp.isoformat(),
+                    last_clip_tmstp.isoformat()
+                )
+                event_end_timestamp = last_clip_tmstp
+
+        # Display final timestamps
+        print(
+            f"{get_current_timestamp()}  Creating video from: "
+            f"{event_start_timestamp.astimezone(get_localzone()).isoformat()} to "
+            f"{event_end_timestamp.astimezone(get_localzone()).isoformat()}"
+        )
+
+        _LOGGER.debug(
+            "Final event timestamps: start=%s, end=%s (UTC)",
+            event_start_timestamp.isoformat(),
+            event_end_timestamp.isoformat()
+        )
 
         # Put them together to create the filename for the folder.
         event_movie_filename = (
@@ -5774,8 +5953,38 @@ def main() -> int:
     if args.start_timestamp is not None:
         try:
             start_timestamp = isoparse(args.start_timestamp)
+
+            # Handle naive timestamps - assume local timezone and warn user
             if start_timestamp.tzinfo is None:
-                start_timestamp = start_timestamp.astimezone(get_localzone())
+                print(
+                    f"{get_current_timestamp()}Processing start_timestamp: {args.start_timestamp}"
+                )
+                print(
+                    f"{get_current_timestamp()}  No timezone specified, interpreting as local time: {get_localzone()}"
+                )
+                start_timestamp = start_timestamp.replace(tzinfo=get_localzone())
+
+            # Normalize to UTC for internal use and display both formats
+            start_timestamp_utc = start_timestamp.astimezone(timezone.utc)
+            start_timestamp_local = start_timestamp.astimezone(get_localzone())
+
+            print(
+                f"{get_current_timestamp()}  Normalized to UTC: {start_timestamp_utc.isoformat()}"
+            )
+            print(
+                f"{get_current_timestamp()}  Normalized to LOCAL: {start_timestamp_local.isoformat()}"
+            )
+
+            _LOGGER.debug(
+                "User provided start_timestamp: %s (UTC: %s, LOCAL: %s)",
+                args.start_timestamp,
+                start_timestamp_utc.isoformat(),
+                start_timestamp_local.isoformat()
+            )
+
+            # Store as UTC for internal comparisons
+            start_timestamp = start_timestamp_utc
+
         except ValueError as e:
             print(
                 f"{get_current_timestamp()}Start timestamp ({args.start_timestamp}) "
@@ -5788,8 +5997,38 @@ def main() -> int:
     if args.end_timestamp is not None:
         try:
             end_timestamp = isoparse(args.end_timestamp)
+
+            # Handle naive timestamps - assume local timezone and warn user
             if end_timestamp.tzinfo is None:
-                end_timestamp = end_timestamp.astimezone(get_localzone())
+                print(
+                    f"{get_current_timestamp()}Processing end_timestamp: {args.end_timestamp}"
+                )
+                print(
+                    f"{get_current_timestamp()}  No timezone specified, interpreting as local time: {get_localzone()}"
+                )
+                end_timestamp = end_timestamp.replace(tzinfo=get_localzone())
+
+            # Normalize to UTC for internal use and display both formats
+            end_timestamp_utc = end_timestamp.astimezone(timezone.utc)
+            end_timestamp_local = end_timestamp.astimezone(get_localzone())
+
+            print(
+                f"{get_current_timestamp()}  Normalized to UTC: {end_timestamp_utc.isoformat()}"
+            )
+            print(
+                f"{get_current_timestamp()}  Normalized to LOCAL: {end_timestamp_local.isoformat()}"
+            )
+
+            _LOGGER.debug(
+                "User provided end_timestamp: %s (UTC: %s, LOCAL: %s)",
+                args.end_timestamp,
+                end_timestamp_utc.isoformat(),
+                end_timestamp_local.isoformat()
+            )
+
+            # Store as UTC for internal comparisons
+            end_timestamp = end_timestamp_utc
+
         except ValueError as e:
             print(
                 f"{get_current_timestamp()}End timestamp ({args.end_timestamp}) "
